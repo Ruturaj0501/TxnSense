@@ -38,8 +38,32 @@ CITY_TIERS = [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 2]
 CITY_WEIGHTS = np.array([14, 13, 11, 8, 7, 9, 6, 6, 5, 4, 4, 3, 2, 2, 6], dtype=float)
 CITY_WEIGHTS /= CITY_WEIGHTS.sum()
 IST = timezone(timedelta(hours=5, minutes=30))
-FAILURE_SHARE = 0.30
-SPECIAL_DATES = {(1, 26), (8, 15), (10, 2)}
+SPECIAL_DATES = {
+    # National & Gazetted Holidays
+    (1, 1),   # New Year's Day
+    (1, 14),  # Makar Sankranti / Pongal
+    (1, 26),  # Republic Day
+    (5, 1),   # Maharashtra Day / Labour Day
+    (8, 15),  # Independence Day
+    (10, 2),  # Gandhi Jayanti
+    (12, 25), # Christmas
+
+    # Major Indian Festival & Shopping Surge Windows (2026–2027)
+    (3, 4),   # Holi
+    (3, 19),  # Gudi Padwa / Ugadi
+    (3, 21),  # Eid-ul-Fitr
+    (8, 28),  # Raksha Bandhan
+    (9, 4),   # Janmashtami
+    (9, 14),  # Ganesh Chaturthi
+    (10, 19), # Dussehra / Vijayadashami
+    (10, 20), # Dussehra / festive shopping surge
+    (11, 6),  # Dhanteras
+    (11, 7),  # Choti Diwali
+    (11, 8),  # Diwali / Lakshmi Pujan
+    (11, 9),  # Govardhan Puja / New Year
+    (11, 10), # Bhai Dooj
+    (11, 24), # Guru Nanak Jayanti
+}
 HOPS = ["network", "payer_psp", "sender_bank", "npci_switch", "receiver_bank", "receiver_psp"]
 FIELDS = """
 transaction_id sender_bank receiver_bank payment_app sender_upi_id receiver_upi_id
@@ -139,19 +163,11 @@ def bank_latency(utilization, state):
     return 280 + 160 * utilization + 350 * max(0, utilization - .7) ** 1.5 + 320 * state
 
 
-def choose_failure(rng, risk, failures_left, remaining, unavailable):
-    """Exact quota for finite datasets; risk-based outcomes for endless streams."""
+def choose_failure(rng, risk, unavailable):
+    """Organic risk-based outcomes driven by live bank, switch, and network incidents."""
     if unavailable:
         return True
-    if remaining is None:
-        return bool(rng.random() < risk)
-    if failures_left == 0:
-        return False
-    if failures_left == remaining:
-        return True
-    target = failures_left / remaining
-    odds = risk / (1 - risk) * target / (1 - target) / (FAILURE_SHARE / (1 - FAILURE_SHARE))
-    return bool(rng.random() < odds / (1 + odds))
+    return bool(rng.random() < risk)
 
 
 def simulate_outcome(rng, fail, hazards, business_risk, means, ss, rs):
@@ -233,7 +249,6 @@ def generate_transactions(rows=100000, seed=None, start_date=None, completion_or
     pending = []
     retries = []
     count = failures = next_new = 0
-    target_failures = round(rows * FAILURE_SHARE) if rows is not None else None
     last_minute = -1
 
     def finish(event):
@@ -279,12 +294,6 @@ def generate_transactions(rows=100000, seed=None, start_date=None, completion_or
         ss, rs = int(banks.state[sender]), int(banks.state[receiver])
         ns, aps, cs = int(switch.state[0]), int(apps.state[app]), int(networks.state[city])
         unavailable = ss == 3 or rs == 3
-        failures_left = None if rows is None else target_failures - failures
-        remaining = None if rows is None else rows - count
-        # If the offline failure quota is full, omit unavailable candidates
-        # rather than assign them impossible success labels.
-        if failures_left == 0 and unavailable:
-            continue
 
         sh = sender_history[sender].snapshot(now)
         rh = receiver_history[receiver].snapshot(now)
@@ -304,7 +313,7 @@ def generate_transactions(rows=100000, seed=None, start_date=None, completion_or
         business_risk = .085 + .025 * (amount > 5000)
         tech_risk = 1 - float(np.prod(1 - hazards))
         risk = tech_risk + (1 - tech_risk) * business_risk
-        failed = choose_failure(rng, risk, failures_left, remaining, unavailable)
+        failed = choose_failure(rng, risk, unavailable)
         lats, reason, component, technical, code = simulate_outcome(rng, failed, hazards, business_risk, means, ss, rs)
         total = sum(v for v in lats if v is not None)
         end = now + total
@@ -368,7 +377,6 @@ def generate_transactions(rows=100000, seed=None, start_date=None, completion_or
     if completion_order:
         while pending:
             yield finish(heapq.heappop(pending))
-    assert failures == target_failures
 
 
 # 4. Output to a JSON file or a stream using the same generator.
